@@ -1,6 +1,16 @@
 const LOCAL='dinnerDecision.v3';
 const DEFAULTS=[['烧烤','🍖'],['火锅','🍲'],['炒菜','🥘'],['粤菜','🥢'],['日料','🍣'],['韩餐','🍱'],['小龙虾','🦞'],['面馆','🍜']],$=id=>document.getElementById(id);
 let cloud=false,session=null,groupId=null,groupName='',myName='',members=[],historyLimit=20,deleteTarget=null,clearActive=false,holdStart=0,holdRaf=0,syncTimer=0,syncBusy=false;
+let recordScope='', saveBusy=false, historyRequest=0;
+const pendingRecordIds=new Map();
+const currentRecordScope=()=>cloud&&session?.user?.id&&groupId?JSON.stringify([session.user.id,groupId]):'local';
+function sharedRecordId(){
+  if(globalThis.crypto?.randomUUID)return globalThis.crypto.randomUUID();
+  const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
+  bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+  const h=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+  return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
+}
 const state={mode:'fair',sound:true,candidates:[],history:[],weightHistory:[],finalists:[],result:null,rejectCount:0,regretUsed:false};
 const uid=()=>globalThis.crypto?.randomUUID?.()||'c_'+Date.now().toString(36)+Math.random().toString(36).slice(2),today=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};
 function loadLocal(){try{const s=JSON.parse(localStorage.getItem(LOCAL)||localStorage.getItem('dinnerDecision.v2')||'{}');state.mode=s.mode==='smart'?'smart':'fair';state.sound=s.sound!==false;state.candidates=Array.isArray(s.candidates)&&s.candidates.length?s.candidates.map(x=>({id:String(x.id||uid()),name:String(x.name).slice(0,30),emoji:String(x.emoji||'🍽️'),enabled:x.enabled!==false})):DEFAULTS.map(([name,emoji])=>({id:uid(),name,emoji,enabled:true}));state.history=Array.isArray(s.history)?s.history:[];state.weightHistory=state.history.slice(0,50)}catch{state.candidates=DEFAULTS.map(([name,emoji])=>({id:uid(),name,emoji,enabled:true}))}}
@@ -26,11 +36,47 @@ async function final(regret=false){let t=0,i=0,delay=72;await new Promise(ok=>{f
 function reject(){state.rejectCount++;renderJaw();const m=['看来你还有一点自己的想法。','又不要？命运开始怀疑自己了。','你不是不知道吃什么，你只是在等我说出你想吃的那个 😂'];toast(m[Math.min(state.rejectCount-1,2)],1700)}
 async function regret(){if(state.regretUsed)return toast('这次不许反悔了 😏');reject();state.regretUsed=true;await final(true)}
 const open=id=>$(id).classList.remove('hidden'),close=id=>$(id).classList.add('hidden');document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>close(b.dataset.close));document.querySelectorAll('.overlay').forEach(o=>o.onclick=e=>{if(e.target===o)close(o.id)});
-function openRecord(id=''){const s=$('recordCandidate');s.replaceChildren();state.candidates.forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=`${x.emoji} ${x.name}`;o.selected=x.id===id;s.append(o)});$('recordDate').value=today();$('recordPeriod').value='晚餐';$('recordNote').value='';$('noteCount').textContent='0/500';open('recordOverlay')}
+function openRecord(id=''){if(saveBusy)return;recordScope=currentRecordScope();const s=$('recordCandidate');s.replaceChildren();state.candidates.forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=`${x.emoji} ${x.name}`;o.selected=x.id===id;s.append(o)});$('recordDate').value=today();$('recordPeriod').value='晚餐';$('recordNote').value='';$('noteCount').textContent='0/500';open('recordOverlay')}
 function openDelete(h){deleteTarget=h;$('deletePreview').textContent=`${htext(h)} · ${h.candidate_name_snapshot||h.name}${h.note?'\n备注：'+h.note:''}`;open('deleteOverlay')}
 async function rest(path,opts={}){try{return await ToolboxAuth.rest(path,opts)}catch(e){if(e?.code==='SESSION_REVOKED'||e?.code==='AUTH_REQUIRED'){session=null;cloud=false;stopSync();renderSync()}throw e}}
 const q=v=>encodeURIComponent(v);
-async function saveRecord(){const c=state.candidates.find(x=>x.id===$('recordCandidate').value);if(!c)return toast('请选择吃了什么');const base={candidate_id:c.id,candidate_name_snapshot:c.name,emoji_snapshot:c.emoji,meal_date:$('recordDate').value||today(),meal_period:$('recordPeriod').value,note:$('recordNote').value.trim()};try{if(cloud){await rest('dinner_history',{method:'POST',body:{...base,group_id:groupId,created_by:session.user.id},prefer:'return=minimal'});await loadHistory()}else{const local={...base,id:uid(),name:c.name,emoji:c.emoji,created_at:new Date().toISOString()};state.history.unshift(local);state.weightHistory=state.history.slice(0,50);saveLocal();renderHistory()}close('recordOverlay');toast('已记录这顿饭')}catch(e){toast('保存失败：'+e.message,2600)}}
+async function saveRecord(){
+  if(saveBusy)return;
+  if(recordScope!==currentRecordScope())return toast('账户状态已变化，请重新打开记录页面',3000);
+  const c=state.candidates.find(x=>x.id===$('recordCandidate').value);
+  if(!c)return toast('请选择吃了什么');
+  const base={candidate_id:c.id,candidate_name_snapshot:c.name,emoji_snapshot:c.emoji,meal_date:$('recordDate').value||today(),meal_period:$('recordPeriod').value,note:$('recordNote').value.trim()};
+  const target=recordScope, button=$('saveRecordBtn');
+  saveBusy=true;button.disabled=true;
+  try{
+    if(target!=='local'){
+      // A lost response can mean the write already committed. Retry the same immutable row ID.
+      const key=JSON.stringify([target,base.candidate_id,base.meal_date,base.meal_period,base.note]);
+      let id=pendingRecordIds.get(key);
+      if(!id){id=sharedRecordId();pendingRecordIds.set(key,id)}
+      try{
+        await rest('dinner_history?on_conflict=id',{method:'POST',body:{...base,id,group_id:groupId,created_by:session.user.id},prefer:'resolution=ignore-duplicates,return=minimal'});
+      }catch(e){
+        toast('暂未确认保存；请保留原内容重试，不会重复记录',3600);
+        return;
+      }
+      pendingRecordIds.delete(key);
+      if(currentRecordScope()!==target)return;
+      close('recordOverlay');toast('已记录这顿饭');
+      try{await loadHistory()}catch{
+        if(currentRecordScope()===target)toast('已保存，列表暂未刷新，稍后会自动同步',3200);
+      }
+    }else{
+      const local={...base,id:uid(),name:c.name,emoji:c.emoji,created_at:new Date().toISOString()};
+      const previous=state.history;
+      state.history=[local,...previous];
+      try{saveLocal()}catch(e){state.history=previous;throw e}
+      state.weightHistory=state.history.slice(0,50);renderHistory();
+      close('recordOverlay');toast('已记录这顿饭');
+    }
+  }catch(e){toast('保存失败：'+e.message,2600)}
+  finally{saveBusy=false;button.disabled=false}
+}
 async function deleteHistory(){if(!deleteTarget)return;try{if(cloud){await rest(`dinner_history?id=eq.${q(deleteTarget.id)}&group_id=eq.${q(groupId)}`,{method:'DELETE'});await loadHistory()}else{state.history=state.history.filter(x=>x.id!==deleteTarget.id);state.weightHistory=state.history.slice(0,50);saveLocal();renderHistory()}close('deleteOverlay');deleteTarget=null;toast('已删除；不再参与智能随机')}catch(e){toast('删除失败：'+e.message,2600)}}
 async function clearHistory(){try{if(cloud){await rest(`dinner_history?group_id=eq.${q(groupId)}`,{method:'DELETE'});await loadHistory()}else{state.history=[];state.weightHistory=[];saveLocal();renderHistory()}close('clearOverlay');toast('最近历史已清空')}catch(e){toast('清空失败：'+e.message,2600)}}
 function resetHold(){clearActive=false;cancelAnimationFrame(holdRaf);$('holdProgress').style.width='0%';$('holdLabel').textContent='按住 1.2 秒确认清空'}function holdStep(t){if(!clearActive)return;const r=Math.min(1,(t-holdStart)/1200);$('holdProgress').style.width=r*100+'%';$('holdLabel').textContent=r>=1?'正在清空…':`继续按住 ${Math.max(0,1.2-(t-holdStart)/1000).toFixed(1)} 秒`;if(r>=1){clearActive=false;return clearHistory()}holdRaf=requestAnimationFrame(holdStep)}$('holdClearBtn').onpointerdown=e=>{e.preventDefault();clearActive=true;holdStart=performance.now();holdRaf=requestAnimationFrame(holdStep)};['pointerup','pointercancel'].forEach(ev=>$('holdClearBtn').addEventListener(ev,()=>{if(clearActive){resetHold();toast('已取消清空',700)}}));
@@ -39,7 +85,15 @@ async function setEnabled(x,v){if(cloud){try{await rest(`dinner_candidates?id=eq
 async function delCandidate(x){if(cloud){try{await rest(`dinner_candidates?id=eq.${q(x.id)}&group_id=eq.${q(groupId)}`,{method:'DELETE'});await loadCandidates()}catch(e){toast('删除失败：'+e.message,2200)}}else{state.candidates=state.candidates.filter(y=>y.id!==x.id);saveLocal();renderCandidates();renderManager()}}
 async function addCandidate(){const name=$('newCandidateInput').value.trim();if(!name)return toast('请输入候选名称');if(state.candidates.some(x=>x.name===name))return toast('这个候选已经存在');try{if(cloud){await rest('dinner_candidates',{method:'POST',body:{group_id:groupId,name,emoji:'🍽️',enabled:true,created_by:session.user.id},prefer:'return=minimal'});await loadCandidates()}else{state.candidates.push({id:uid(),name,emoji:'🍽️',enabled:true});saveLocal();renderCandidates();renderManager()}$('newCandidateInput').value='';toast(`已添加「${name}」`)}catch(e){toast('添加失败：'+e.message,2200)}}
 async function loadCandidates(){const data=await rest(`dinner_candidates?select=id,name,emoji,enabled&group_id=eq.${q(groupId)}&order=created_at.asc`);state.candidates=data||[];renderCandidates();renderManager()}
-async function loadHistory(){const fields='id,candidate_id,candidate_name_snapshot,emoji_snapshot,meal_date,meal_period,note,created_by,created_at';const [a,b]=await Promise.all([rest(`dinner_history?select=${fields}&group_id=eq.${q(groupId)}&order=meal_date.desc,created_at.desc&limit=${historyLimit}`),rest(`dinner_history?select=candidate_id,meal_date&group_id=eq.${q(groupId)}&order=meal_date.desc,created_at.desc&limit=50`)]);state.history=a||[];state.weightHistory=b||[];renderHistory()}
+async function loadHistory(){
+  if(!cloud)return;
+  const request=++historyRequest,scope=currentRecordScope(),visibleLimit=historyLimit;
+  const fields='id,candidate_id,candidate_name_snapshot,emoji_snapshot,meal_date,meal_period,note,created_by,created_at';
+  const data=await rest(`dinner_history?select=${fields}&group_id=eq.${q(groupId)}&order=meal_date.desc,created_at.desc,id.desc&limit=${Math.max(50,visibleLimit)}`);
+  if(request!==historyRequest||scope!==currentRecordScope())return;
+  const rows=data||[];
+  state.history=rows.slice(0,visibleLimit);state.weightHistory=rows.slice(0,50);renderHistory();
+}
 async function loadGroupState(){const data=await rest(`dinner_group_state?select=random_mode&group_id=eq.${q(groupId)}&limit=1`);state.mode=data?.[0]?.random_mode==='smart'?'smart':'fair';renderMode()}
 async function syncTick(){if(!cloud||syncBusy||document.hidden)return;syncBusy=true;try{await Promise.all([loadCandidates(),loadHistory(),loadGroupState()])}catch(e){console.warn('sync failed',e?.code||'SYNC_ERROR')}finally{syncBusy=false}}
 function startSync(){stopSync();syncTimer=setInterval(syncTick,3000);document.addEventListener('visibilitychange',onVisible)}function stopSync(){if(syncTimer){clearInterval(syncTimer);syncTimer=0}document.removeEventListener('visibilitychange',onVisible)}function onVisible(){if(!document.hidden)syncTick()}
@@ -48,7 +102,7 @@ async function login(){const email=$('loginEmail').value.trim(),password=$('logi
 async function logout(){stopSync();await ToolboxAuth.signOut();session=null;cloud=false;groupId=null;groupName='';myName='';members=[];loadLocal();renderAll();renderSync();close('accountOverlay');toast('已回到单机模式')}
 function account(){if(cloud){$('loginFormWrap').classList.add('hidden');$('loggedWrap').classList.remove('hidden');$('accountTitle').textContent='共享账户';$('loggedText').textContent=`${myName} · ${groupName} · 候选、筛选、随机模式与历史会自动同步。`}else{$('loginFormWrap').classList.remove('hidden');$('loggedWrap').classList.add('hidden');$('accountTitle').textContent='登录共享菜单'}open('accountOverlay')}
 function renderAll(){renderMode();renderCandidates();renderHistory();renderJaw();$('soundBtn').textContent=state.sound?'🔊':'🔇'}
-$('fairBtn').onclick=()=>setMode('fair');$('smartBtn').onclick=()=>setMode('smart');$('manageBtn').onclick=()=>{renderManager();open('managerOverlay')};$('drawThreeBtn').onclick=()=>draw3(false);$('replaceThreeBtn').onclick=()=>draw3(true);$('startFinalBtn').onclick=()=>final(false);$('regretBtn').onclick=regret;$('confirmBtn').onclick=()=>openRecord(state.result?.id||'');$('addHistoryBtn').onclick=()=>openRecord();$('saveRecordBtn').onclick=saveRecord;$('confirmDeleteBtn').onclick=deleteHistory;$('clearHistoryBtn').onclick=()=>{resetHold();open('clearOverlay')};$('loadMoreBtn').onclick=async()=>{historyLimit+=20;if(cloud)await loadHistory()};$('addCandidateBtn').onclick=addCandidate;$('recordNote').oninput=()=>{$('noteCount').textContent=`${$('recordNote').value.length}/500`};$('accountBtn').onclick=account;$('syncActionBtn').onclick=account;$('loginBtn').onclick=login;$('logoutBtn').onclick=logout;$('soundBtn').onclick=()=>{state.sound=!state.sound;saveLocal();$('soundBtn').textContent=state.sound?'🔊':'🔇'};
+$('fairBtn').onclick=()=>setMode('fair');$('smartBtn').onclick=()=>setMode('smart');$('manageBtn').onclick=()=>{renderManager();open('managerOverlay')};$('drawThreeBtn').onclick=()=>draw3(false);$('replaceThreeBtn').onclick=()=>draw3(true);$('startFinalBtn').onclick=()=>final(false);$('regretBtn').onclick=regret;$('confirmBtn').onclick=()=>openRecord(state.result?.id||'');$('addHistoryBtn').onclick=()=>openRecord();$('saveRecordBtn').onclick=saveRecord;$('confirmDeleteBtn').onclick=deleteHistory;$('clearHistoryBtn').onclick=()=>{resetHold();open('clearOverlay')};$('loadMoreBtn').onclick=async()=>{if(!cloud)return;historyLimit+=20;try{await loadHistory()}catch{toast('历史暂未刷新，请稍后再试')}};$('addCandidateBtn').onclick=addCandidate;$('recordNote').oninput=()=>{$('noteCount').textContent=`${$('recordNote').value.length}/500`};$('accountBtn').onclick=account;$('syncActionBtn').onclick=account;$('loginBtn').onclick=login;$('logoutBtn').onclick=logout;$('soundBtn').onclick=()=>{state.sound=!state.sound;saveLocal();$('soundBtn').textContent=state.sound?'🔊':'🔇'};
 loadLocal();renderAll();renderSync();
 ToolboxAuth.createClient().auth.onAuthStateChange((event)=>{if(event==='SIGNED_OUT'&&cloud){stopSync();session=null;cloud=false;groupId=null;groupName='';myName='';members=[];loadLocal();renderAll();renderSync();toast('登录状态已失效，请重新登录',2200)}});
 (async()=>{try{session=await ToolboxAuth.getSession();if(session)await activate(session)}catch(e){console.warn('restore session failed',e?.code||'AUTH_ERROR');session=null;cloud=false;renderSync()}})();
