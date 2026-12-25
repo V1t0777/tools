@@ -422,6 +422,7 @@
       </form>
 
       <div id="loginError" class="error" aria-live="polite"></div>
+      <button id="retryStartup" type="button" class="primary hidden">重试连接</button>
 
       <div class="privacy">
         本页面不提供公开注册。普通成员只读，管理员统一维护。
@@ -631,6 +632,7 @@
   let monthCursor = new Date();
   // Prevent stale month requests from replacing the currently selected month.
   let monthLoadVersion = 0;
+  let monthStatus = "idle", todayLoadVersion = 0, entryVersion = 0;
   let selectedDate = null;
 
   let filterGroup = "all";
@@ -659,24 +661,37 @@
     });
   }
 
-  async function loadHolidayYear(year) {
-    if (holidayCache.has(year)) return holidayCache.get(year);
-    try {
-      const r = await fetch(`../holidays/${year}.json`,{cache:"no-cache"});
-      if (!r.ok) throw new Error("holiday file missing");
-      const data = await r.json();
-      const days = data.days || {};
-      holidayCache.set(year,days);
-      return days;
-    } catch {
-      holidayCache.set(year,{});
-      return {};
-    }
+  const holidayPending = new Map();
+  const holidayRetryAfter = new Map();
+  function loadHolidayYear(year) {
+    if (holidayCache.has(year)) return Promise.resolve(holidayCache.get(year));
+    if (holidayPending.has(year)) return holidayPending.get(year);
+    if ((holidayRetryAfter.get(year) || 0) > Date.now()) return Promise.resolve({});
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const pending = (async () => {
+      try {
+        const r = await fetch(`../holidays/${year}.json`, {signal:controller.signal});
+        if (!r.ok) throw new Error("holiday file unavailable");
+        const data = await r.json();
+        const days = data.days || {};
+        holidayCache.set(year, days);
+        return days;
+      } catch {
+        // A transient failure must not permanently cache an empty year.
+        holidayRetryAfter.set(year, Date.now() + 60000);
+        return {};
+      } finally {
+        clearTimeout(timer);
+        holidayPending.delete(year);
+      }
+    })();
+    holidayPending.set(year, pending);
+    return pending;
   }
 
-  async function holidayFor(ymd) {
-    const days = await loadHolidayYear(Number(ymd.slice(0,4)));
-    return days[ymd] || null;
+  function holidayFor(ymd) {
+    return holidayCache.get(Number(ymd.slice(0,4)))?.[ymd] || null;
   }
 
   function filteredAssignments(items) {
@@ -704,6 +719,10 @@
   }
 
   function showLogin() {
+    entryVersion++;monthLoadVersion++;todayLoadVersion++;monthStatus="idle";
+    assignments=[];members=[];staff=[];types=[];myMemberId=null;me=null;isAdmin=false;selectedDate=null;
+    ["grid","scheduleTable","list","todayGroups"].forEach(id=>$(id).replaceChildren());
+    ["detailOverlay","editOverlay"].forEach(id=>$(id).classList.add("hidden"));
     clearSecurityAlert();
     $("loginPage").classList.remove("hidden");
     $("deniedPage").classList.add("hidden");
@@ -725,6 +744,8 @@
 
   $("loginForm").addEventListener("submit", async e => {
     e.preventDefault();
+    if(startupBusy||enterAppPromise)return;
+    $("retryStartup").classList.add("hidden");
     $("loginError").textContent = "";
     $("loginBtn").disabled = true;
     $("loginBtn").textContent = "正在登录…";
@@ -738,30 +759,47 @@
       if (error) throw error;
       await enterApp();
     } catch (err) {
-      $("loginError").textContent = ToolboxAuth.authMessage(err);
+      startupFailure(err);
     } finally {
       $("loginBtn").disabled = false;
       $("loginBtn").textContent = "登录";
     }
   });
 
+  let startupBusy = false;
+  function startupFailure(err) {
+    showLogin();
+    const retryable = !!ToolboxAuth.peekSession();
+    $("retryStartup").classList.toggle("hidden", !retryable);
+    $("loginError").textContent = retryable
+      ? "暂时无法连接排班服务，请重试连接，无需重新输入密码。"
+      : ToolboxAuth.authMessage(err);
+  }
+
   async function init() {
-    const {data:{session}} = await db.auth.getSession();
-
-    if (!session) {
-      showLogin();
-      return;
-    }
-
+    if (startupBusy) return;
+    startupBusy = true;
+    $("loginBtn").disabled = true;
+    $("retryStartup").classList.add("hidden");
+    if (ToolboxAuth.peekSession()) $("loginError").textContent = "正在验证登录状态…";
     try {
+      const {data:{session},error} = await db.auth.getSession();
+      if (error) throw error;
+      if (!session) {
+        showLogin();
+        $("loginError").textContent = "";
+        return;
+      }
       await enterApp();
+      $("loginError").textContent = "";
     } catch (err) {
-      console.warn('admin-night-shift request failed', err?.code||'OPERATION_ERROR');
-      await db.auth.signOut();
-      showLogin();
-      $("loginError").textContent = "登录状态或授权检查失败，请重新登录。";
+      startupFailure(err);
+    } finally {
+      startupBusy = false;
+      $("loginBtn").disabled = false;
     }
   }
+  $("retryStartup").addEventListener("click", init);
 
   // Coalesce simultaneous entry from session restore and the login form.
   function enterApp() {
@@ -795,9 +833,14 @@
   }
 
   async function enterAppInternal() {
+    const version=++entryVersion;
+    const account=ToolboxAuth.peekSession()?.user?.id;
+    const stillCurrent=()=>version===entryVersion && !!ToolboxAuth.peekSession() && ToolboxAuth.peekSession()?.user?.id===account;
+    void loadHolidayYear(monthCursor.getFullYear());
     const {data:allowed,error:accessError} =
       await db.rpc("can_access_department_roster");
 
+    if(!stillCurrent())return;
     if (accessError) throw accessError;
 
     if (allowed !== true) {
@@ -805,17 +848,21 @@
       return;
     }
 
-    const {data:id,error:idError} = await db.rpc("current_member_id");
-    if (idError || !id) throw new Error("账号未绑定成员身份。");
-    myMemberId = id;
-
-    const [memberRes,adminRes,staffRes,typeRes] = await Promise.all([
+    // Access has been checked. Fetch all independent reads concurrently.
+    const monthRequest=fetchMonth(monthCursor.getFullYear(),monthCursor.getMonth());
+    const todayRequest=fetchToday(toYMD(new Date()));
+    const [idRes,memberRes,adminRes,staffRes,typeRes] = await Promise.all([
+      db.rpc("current_member_id"),
       db.from("members").select("id,nickname,color"),
       db.rpc("is_admin"),
       db.from("staff").select("id,name,color,active").eq("active",true).order("name"),
       db.from("duty_types").select("id,code,label,group_name,color,sort_order,active").eq("active",true).order("sort_order")
     ]);
 
+    if(!stillCurrent())return;
+    if(idRes.error)throw idRes.error;
+    if(!idRes.data)throw new Error("账号未绑定成员身份。");
+    myMemberId=idRes.data;
     if (memberRes.error) throw memberRes.error;
     if (adminRes.error) throw adminRes.error;
     if (staffRes.error) throw staffRes.error;
@@ -850,8 +897,8 @@
     }).catch(() => {});
 
     await Promise.all([
-      loadMonth(),
-      loadToday()
+      loadMonth(monthRequest),
+      loadToday(todayRequest)
     ]);
   }
 
@@ -883,50 +930,66 @@
     $("email").focus();
   });
 
-  async function loadMonth() {
+  function fetchMonth(y,m) {
+    return db.from("schedule_assignments")
+      .select("id,work_date,duty_type_id,staff_id,time_slot,note")
+      .gte("work_date",toYMD(new Date(y,m,1)))
+      .lte("work_date",toYMD(new Date(y,m+1,0)))
+      .order("work_date",{ascending:true}).execute();
+  }
+
+  function fetchToday(ds) {
+    return db.from("schedule_assignments")
+      .select("id,work_date,duty_type_id,staff_id,time_slot,note")
+      .eq("work_date",ds).execute();
+  }
+
+  async function loadMonth(prefetched=null) {
     const requestVersion = ++monthLoadVersion;
-    // Snapshot the month before any await: navigation can happen while requests run.
-    const y = monthCursor.getFullYear();
-    const m = monthCursor.getMonth();
-    const first = new Date(y,m,1);
-    const last = new Date(y,m+1,0);
+    const y = monthCursor.getFullYear(), m = monthCursor.getMonth();
+    const first = new Date(y,m,1),last = new Date(y,m+1,0);
     const firstVisible = new Date(y,m,1-first.getDay());
     const visibleCells = Math.max(35,Math.ceil((first.getDay()+last.getDate())/7)*7);
     const lastVisible = new Date(y,m,1-first.getDay()+visibleCells-1);
     const visibleYears = new Set([y,firstVisible.getFullYear(),lastVisible.getFullYear()]);
-
-    // Holiday data is fetched once before calendar construction, never per cell.
-    await Promise.all([...visibleYears].map(loadHolidayYear));
-    if (requestVersion !== monthLoadVersion) return;
-
-    const {data,error} = await db
-      .from("schedule_assignments")
-      .select("id,work_date,duty_type_id,staff_id,time_slot,note")
-      .gte("work_date",toYMD(first))
-      .lte("work_date",toYMD(last))
-      .order("work_date",{ascending:true});
-
-    if (requestVersion !== monthLoadVersion) return;
-    if (error) {
-      console.warn('admin-night-shift request failed', error?.code||'OPERATION_ERROR');
-      assignments = [];
+    monthStatus="loading";assignments=[];renderAll();
+    const holidayTask=Promise.all([...visibleYears].map(loadHolidayYear));
+    void holidayTask.then(()=>{
+      if(requestVersion===monthLoadVersion&&monthStatus==="ready")renderAll();
+    });
+    const {data,error}=await (prefetched||fetchMonth(y,m));
+    if(requestVersion!==monthLoadVersion)return;
+    if(error){
+      console.warn('admin-night-shift request failed',error?.code||'OPERATION_ERROR');
+      monthStatus="error";
     } else {
-      assignments = data || [];
+      assignments=data||[];monthStatus="ready";
     }
-
-    await renderAll();
+    renderAll();
   }
 
-  async function renderAll() {
-    if (viewMode === "calendar") {
-      await renderCalendar();
-    } else {
-      renderTable();
+  function renderAll() {
+    $("addBtn").disabled=monthStatus!=="ready";
+    if(monthStatus!=="ready"){
+      const title=`${monthCursor.getFullYear()}年${monthCursor.getMonth()+1}月`;
+      $("calTitle").textContent=title;$("tableTitle").textContent=title;
+      $("grid").replaceChildren();$("scheduleTable").replaceChildren();
+      const failed=monthStatus==="error";
+      $("countText").textContent=failed?"加载失败":"加载中…";
+      const list=$("list");
+      list.replaceChildren(createEmpty(failed?"排班加载失败，请重试。":"正在加载排班…"));
+      if(failed){
+        const retry=document.createElement("button");retry.className="small";retry.textContent="重试";
+        retry.addEventListener("click",()=>loadMonth());list.appendChild(retry);
+      }
+      return;
     }
+    if(viewMode==="calendar")renderCalendar();else renderTable();
     renderList();
   }
 
-  async function loadToday() {
+  async function loadToday(prefetched=null) {
+    const version=++todayLoadVersion;
     const now = new Date();
     $("todayDate").textContent =
       new Intl.DateTimeFormat("zh-CN",{
@@ -935,16 +998,15 @@
 
     const ds = toYMD(now);
 
-    const {data,error} = await db
-      .from("schedule_assignments")
-      .select("id,work_date,duty_type_id,staff_id,time_slot,note")
-      .eq("work_date",ds);
-
     const holder = $("todayGroups");
+    holder.replaceChildren(createEmpty("正在加载今日排班…"));
+    const {data,error}=await (prefetched||fetchToday(ds));
+    if(version!==todayLoadVersion)return;
     holder.replaceChildren();
 
     if (error) {
       holder.appendChild(createEmpty("今天排班加载失败"));
+      const retry=document.createElement("button");retry.className="small";retry.textContent="重试";retry.addEventListener("click",()=>loadToday());holder.appendChild(retry);
       return;
     }
 
@@ -1357,11 +1419,12 @@
   $("prevTable").addEventListener("click",() => changeMonth(-1));
   $("nextTable").addEventListener("click",() => changeMonth(1));
 
-  async function openDetail(ds) {
+  function openDetail(ds) {
+    if(monthStatus!=="ready")return;
     selectedDate = ds;
     $("detailTitle").textContent = displayDate(ds);
 
-    const holiday = await holidayFor(ds);
+    const holiday = holidayFor(ds);
     $("detailHoliday").textContent = holiday
       ? `${holiday.type === "holiday" ? "休" : "班"} · ${holiday.name}`
       : "";
@@ -1581,6 +1644,7 @@
   }
 
   function openEditor(ds) {
+    if(!isAdmin||monthStatus!=="ready")return;
     $("editDate").value = ds;
     $("editError").textContent = "";
 
