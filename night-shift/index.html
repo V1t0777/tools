@@ -264,7 +264,7 @@
   let myMemberId=null,myMember=null,members=[],shifts=[],calendarDate=new Date(),nextShift=null,countdownTimer=null;
   const holidayCache = new Map();
   let monthLoadVersion=0,nextLoadVersion=0,entryVersion=0,enterAppPromise=null;
-  let monthReady=false;
+  let monthReady=false,activeAccount=null;
 
   const $ = id => document.getElementById(id);
   const pad2 = n => String(n).padStart(2,"0");
@@ -353,7 +353,7 @@
   $("retryStartup").addEventListener("click", init);
 
   function showLogin(){
-    entryVersion++;monthLoadVersion++;nextLoadVersion++;monthReady=false;
+    entryVersion++;monthLoadVersion++;nextLoadVersion++;monthReady=false;activeAccount=null;
     shifts=[];members=[];myMemberId=null;myMember=null;nextShift=null;
     if(countdownTimer){clearInterval(countdownTimer);countdownTimer=null;}
     $("calendarGrid").replaceChildren();$("shiftList").replaceChildren();
@@ -383,6 +383,7 @@
   async function enterAppInternal(){
     const version=++entryVersion;
     const account=ToolboxAuth.peekSession()?.user?.id;
+    activeAccount=account;
     const stillCurrent=()=>version===entryVersion && !!ToolboxAuth.peekSession() && ToolboxAuth.peekSession()?.user?.id===account;
     void loadHolidayYear(calendarDate.getFullYear());
     const {data:allowed,error:accessError}=await db.rpc("can_access_night_shift");
@@ -587,7 +588,7 @@
     const version=++nextLoadVersion;
     const today=toYMD(new Date());
     if(countdownTimer){clearInterval(countdownTimer);countdownTimer=null;}
-    nextShift=null;setCountdownEmpty();$("nextShiftDate").textContent="正在加载…";$("nextShiftType").textContent="";$("nextHoliday").textContent="";
+    nextShift=null;setCountdownEmpty();$("nextShiftType").onclick=null;$("nextShiftDate").textContent="正在加载…";$("nextShiftType").textContent="";$("nextHoliday").textContent="";
     const {data,error}=await db.from("night_shifts").select("id,shift_date,shift_type,note").eq("member_id",myMemberId).eq("shift_type","夜班").gte("shift_date",today).order("shift_date",{ascending:true}).limit(1);
     if(version!==nextLoadVersion)return;
     if(error){console.warn('night-shift request failed', error?.code||'OPERATION_ERROR');$("nextShiftDate").textContent="加载失败";$("nextShiftType").textContent="点击此处重试";$("nextShiftType").onclick=()=>loadNextMyShift();return;}
@@ -623,7 +624,10 @@
     $("cdSeconds").textContent=pad2(Math.floor((diff%60000)/1000));
   }
 
-  db.auth.onAuthStateChange(event=>{if(event==="SIGNED_OUT")showLogin();});
+  db.auth.onAuthStateChange(event=>{
+    if(event==="SIGNED_OUT")showLogin();
+    else if(event==="SIGNED_IN"&&activeAccount&&ToolboxAuth.peekSession()?.user?.id!==activeAccount){showLogin();location.reload();}
+  });
   init();
 </script>
 </body>
