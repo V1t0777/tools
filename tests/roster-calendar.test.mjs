@@ -20,8 +20,8 @@ const calendarSource = functionSource(
   "\n  function createCalendarChip(item) {"
 );
 const monthSource = functionSource(
-  "  async function loadMonth() {",
-  "\n  async function renderAll() {"
+  "  function fetchMonth(y,m) {",
+  "\n  function renderAll() {"
 );
 
 const toYMD = d =>
@@ -160,16 +160,18 @@ test("stale month responses never overwrite the latest schedule", async () => {
     monthCursor: new Date(2026, 9, 1),
     monthLoadVersion: 0,
     assignments: [],
+    monthStatus: "idle",
     toYMD,
     loadHolidayYear: async () => ({}),
-    renderAll: async () => rendered.push(context.assignments[0]?.id),
+    renderAll: () => { if (context.monthStatus === "ready") rendered.push(context.assignments[0]?.id); },
     db: {
       from: () => {
         const request = {
           select() { return this; },
           gte() { return this; },
           lte() { return this; },
-          order() {
+          order() { return this; },
+          execute() {
             return new Promise(resolve => pending.push(resolve));
           }
         };
@@ -204,4 +206,54 @@ test("calendar renderer is synchronous and commits once", () => {
     1
   );
   assert.ok(calendarSource.includes("document.createDocumentFragment()"));
+});
+
+// Verify the new non-blocking holiday path and distinguish failed reads from empty months.
+function monthHarness() {
+  const pending = [], holidays = [], rendered = [];
+  const context = {
+    monthCursor: new Date(2026, 11, 1), monthLoadVersion: 0,
+    monthStatus: "idle", assignments: [], toYMD,
+    loadHolidayYear: () => new Promise(resolve => holidays.push(resolve)),
+    renderAll: () => rendered.push({status:context.monthStatus, ids:context.assignments.map(x=>x.id)}),
+    db: {from: () => ({select(){return this;},gte(){return this;},lte(){return this;},order(){return this;},execute(){return new Promise(resolve=>pending.push(resolve));}})},
+    console: {warn(){}}
+  };
+  runInNewContext(monthSource,context);
+  return {context,pending,holidays,rendered};
+}
+
+test("month renders while cross-year holidays are pending and re-renders when available", async () => {
+  const {context,pending,holidays,rendered}=monthHarness();
+  const loading=context.loadMonth();
+  assert.equal(pending.length,1);
+  assert.equal(holidays.length,2);
+  assert.equal(context.monthStatus,"loading");
+  pending[0]({data:[{id:"December"}],error:null});
+  await loading;
+  assert.equal(context.monthStatus,"ready");
+  assert.equal(context.assignments[0].id,"December");
+  const count=rendered.length;
+  holidays.forEach(resolve=>resolve({}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(rendered.length,count+1);
+  assert.equal(context.assignments[0].id,"December");
+});
+
+test("failed month read is not presented as a successful empty schedule", async () => {
+  const {context,pending,holidays,rendered}=monthHarness();
+  const loading=context.loadMonth();
+  pending[0]({data:null,error:{code:"NETWORK_TIMEOUT"}});
+  await loading;
+  assert.equal(context.monthStatus,"error");
+  const count=rendered.length;
+  holidays.forEach(resolve=>resolve({}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(rendered.length,count);
+  assert.equal(context.monthStatus,"error");
+  const retry=context.loadMonth();
+  pending[1]({data:[],error:null});
+  await retry;
+  assert.equal(context.monthStatus,"ready");
+  assert.equal(context.assignments.length,0);
 });
