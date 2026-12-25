@@ -632,7 +632,8 @@
   let monthCursor = new Date();
   // Prevent stale month requests from replacing the currently selected month.
   let monthLoadVersion = 0;
-  let monthStatus = "idle", todayLoadVersion = 0, entryVersion = 0;
+  let monthStatus = "idle", todayLoadVersion = 0, entryVersion = 0, activeAccount = null;
+  let editorLoadVersion=0,editorReadyDate=null,editorSaving=false;
   let selectedDate = null;
 
   let filterGroup = "all";
@@ -719,7 +720,8 @@
   }
 
   function showLogin() {
-    entryVersion++;monthLoadVersion++;todayLoadVersion++;monthStatus="idle";
+    entryVersion++;monthLoadVersion++;todayLoadVersion++;monthStatus="idle";activeAccount=null;
+    editorLoadVersion++;editorReadyDate=null;
     assignments=[];members=[];staff=[];types=[];myMemberId=null;me=null;isAdmin=false;selectedDate=null;
     ["grid","scheduleTable","list","todayGroups"].forEach(id=>$(id).replaceChildren());
     ["detailOverlay","editOverlay"].forEach(id=>$(id).classList.add("hidden"));
@@ -835,6 +837,7 @@
   async function enterAppInternal() {
     const version=++entryVersion;
     const account=ToolboxAuth.peekSession()?.user?.id;
+    activeAccount=account;
     const stillCurrent=()=>version===entryVersion && !!ToolboxAuth.peekSession() && ToolboxAuth.peekSession()?.user?.id===account;
     void loadHolidayYear(monthCursor.getFullYear());
     const {data:allowed,error:accessError} =
@@ -850,7 +853,8 @@
 
     // Access has been checked. Fetch all independent reads concurrently.
     const monthRequest=fetchMonth(monthCursor.getFullYear(),monthCursor.getMonth());
-    const todayRequest=fetchToday(toYMD(new Date()));
+    const todayKey=toYMD(new Date());
+    const todayRequest={date:todayKey,promise:fetchToday(todayKey)};
     const [idRes,memberRes,adminRes,staffRes,typeRes] = await Promise.all([
       db.rpc("current_member_id"),
       db.from("members").select("id,nickname,color"),
@@ -1000,7 +1004,7 @@
 
     const holder = $("todayGroups");
     holder.replaceChildren(createEmpty("正在加载今日排班…"));
-    const {data,error}=await (prefetched||fetchToday(ds));
+    const {data,error}=await (prefetched?.date===ds?prefetched.promise:fetchToday(ds));
     if(version!==todayLoadVersion)return;
     holder.replaceChildren();
 
@@ -1643,22 +1647,41 @@
     }
   }
 
+  // Never populate a replace-day editor with an empty array just because
+  // the selected date is outside the displayed month or a read has failed.
+  async function loadEditorDay(ds) {
+    const version=++editorLoadVersion;
+    editorReadyDate=null;
+    $("saveDay").disabled=true;
+    $("dutyEditor").replaceChildren();
+    $("clinicEditor").replaceChildren();
+    $("editError").textContent="正在加载当天排班…";
+    if(!ds)return;
+    const {data,error}=await fetchToday(ds);
+    if(version!==editorLoadVersion||$("editDate").value!==ds||!isAdmin)return;
+    if(error){
+      $("editError").textContent="当天排班加载失败，无法安全保存。请重新打开编辑页面或重新选择日期。";
+      return;
+    }
+    const items=sortAssignments(data||[]);
+    renderDutyEditor(items);
+    renderClinicEditor(items);
+    editorReadyDate=ds;
+    $("editError").textContent="";
+    $("saveDay").disabled=false;
+  }
+
   function openEditor(ds) {
-    if(!isAdmin||monthStatus!=="ready")return;
-    $("editDate").value = ds;
-    $("editError").textContent = "";
-
-    const dayItems = sortAssignments(
-      assignments.filter(x => x.work_date === ds)
-    );
-
-    renderDutyEditor(dayItems);
-    renderClinicEditor(dayItems);
-
+    if(!isAdmin||monthStatus!=="ready"||editorSaving)return;
+    $("editDate").value=ds;
     $("editOverlay").classList.remove("hidden");
+    void loadEditorDay(ds);
   }
 
   function closeEditor() {
+    editorLoadVersion++;
+    editorReadyDate=null;
+    $("saveDay").disabled=true;
     $("editOverlay").classList.add("hidden");
   }
 
@@ -1669,26 +1692,12 @@
   });
 
   $("addClinicRow").addEventListener("click",() => {
+    if(editorReadyDate!==$("editDate").value||editorSaving)return;
     $("clinicEditor").appendChild(createClinicRow());
   });
 
   $("editDate").addEventListener("change",() => {
-    const ds = $("editDate").value;
-    if (!ds) return;
-
-    const d = parseDate(ds);
-
-    if (
-      d.getFullYear() === monthCursor.getFullYear() &&
-      d.getMonth() === monthCursor.getMonth()
-    ) {
-      const items = sortAssignments(assignments.filter(x => x.work_date === ds));
-      renderDutyEditor(items);
-      renderClinicEditor(items);
-    } else {
-      renderDutyEditor([]);
-      renderClinicEditor([]);
-    }
+    if(!editorSaving)void loadEditorDay($("editDate").value);
   });
 
   function collectEditorItems() {
@@ -1741,6 +1750,8 @@
       return;
     }
 
+    if(editorSaving||editorReadyDate!==ds){$("editError").textContent="请先完成当天排班加载。";return;}
+    const editorVersion=editorLoadVersion;
     const items = collectEditorItems();
 
     const duplicateKeys = new Set();
@@ -1758,12 +1769,14 @@
       }
     }
 
+    editorSaving=true;$("editDate").disabled=true;
     $("saveDay").disabled = true;
     $("saveDay").textContent = "正在保存…";
     $("editError").textContent = "";
 
     try {
       if(!await ToolboxMFA.ensureRecent())return;
+      if(editorVersion!==editorLoadVersion||editorReadyDate!==ds||!isAdmin)return;
       const {error} = await db.rpc("replace_day_schedule",{
         p_date:ds,
         p_items:items
@@ -1771,6 +1784,7 @@
 
       if (error) throw error;
 
+      if(editorVersion!==editorLoadVersion||!isAdmin)return;
       closeEditor();
 
       const d = parseDate(ds);
@@ -1785,13 +1799,15 @@
       $("editError").textContent =
         "保存失败。请检查管理员权限、人员选择或网络连接。";
     } finally {
-      $("saveDay").disabled = false;
+      editorSaving=false;$("editDate").disabled=false;
+      $("saveDay").disabled = !editorReadyDate||editorReadyDate!==$("editDate").value;
       $("saveDay").textContent = "保存当天全部排班";
     }
   });
 
   db.auth.onAuthStateChange(event => {
     if (event === "SIGNED_OUT") showLogin();
+    else if(event==="SIGNED_IN"&&activeAccount&&ToolboxAuth.peekSession()?.user?.id!==activeAccount){showLogin();location.reload();}
   });
 
   init();
